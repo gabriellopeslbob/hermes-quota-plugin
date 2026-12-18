@@ -47,6 +47,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .base import (
@@ -389,11 +390,37 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
 _CLI_TIMEOUT_S = 12.0
 # The weekly bucket moves slowly and every `agy usage` boots the whole CLI, so
 # the panel's refresh cadence (down to 15 s) must not become one agy run per
-# sweep. One CLI answer (or one failure) is reused for this long inside the
-# process that runs the sweeps. Kept in memory: this module never writes to disk.
+# sweep. Sweeps run in short-lived worker processes and this module never
+# writes to disk, so the reuse is driven by the quota cache itself (read-only):
+# the CLI card carries the time of its read in its details line, and a card
+# younger than _CLI_MIN_INTERVAL_S is returned again instead of running agy.
 _CLI_MIN_INTERVAL_S = 600.0
-_cli_last: Optional[tuple[float, Optional[dict[str, Any]]]] = None
-_cli_clock = time.monotonic  # separate seam: tests must not freeze the provider Deadline
+_CLI_DETAIL_PREFIX = "Read from the Antigravity CLI (agy usage) at "
+_CLI_CACHE_FILENAME = "quota_cache.json"  # quota_cache._CACHE_FILENAME
+_cli_clock = time.time  # separate seam: tests must not freeze the provider Deadline
+
+
+def _previous_cli_result(now: float) -> Optional[QuotaResult]:
+    """The CLI card from the last sweep if it is younger than the interval, else None."""
+    try:
+        from hermes_constants import get_hermes_home
+        path = os.path.join(str(get_hermes_home()), _CLI_CACHE_FILENAME)
+        with open(path, "r", encoding="utf-8") as fh:
+            record = json.load(fh)["providers"][_PROVIDER_ID]
+        stamp = next(d[len(_CLI_DETAIL_PREFIX):] for d in record["details"]
+                     if isinstance(d, str) and d.startswith(_CLI_DETAIL_PREFIX))
+        read_at = datetime.fromisoformat(stamp).timestamp()
+    except Exception:
+        return None
+    if not (0 <= now - read_at < _CLI_MIN_INTERVAL_S) or record.get("unavailable_reason"):
+        return None
+    windows = [QuotaWindow(label=str(w["label"]), used_percent=w.get("used_percent"),
+                           reset_at=w.get("reset_at"))
+               for w in record.get("windows") or [] if isinstance(w, dict) and w.get("label")]
+    if not windows:
+        return None
+    return QuotaResult(label=_PROVIDER_ID, windows=windows, plan=None,
+                       details=[_CLI_DETAIL_PREFIX + stamp])
 
 
 def _agy_path() -> Optional[str]:
@@ -447,20 +474,19 @@ def _windows_from(payload: Any) -> list[QuotaWindow]:
 
 
 def _fetch_via_cli(deadline: "Deadline") -> QuotaResult:
-    global _cli_last
     now = _cli_clock()
-    if _cli_last is not None and 0 <= now - _cli_last[0] < _CLI_MIN_INTERVAL_S:
-        data = _cli_last[1]
-    else:
-        data = _cli_usage(deadline.slice(_CLI_TIMEOUT_S))
-        _cli_last = (now, data)
+    previous = _previous_cli_result(now)
+    if previous is not None:
+        return previous
+    data = _cli_usage(deadline.slice(_CLI_TIMEOUT_S))
     if data is None:
         return build_unavailable(_PROVIDER_ID, "no-credentials")
     windows = _windows_from(data)
     if not windows:
         return build_unavailable(_PROVIDER_ID, "no-data")
+    read_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds")
     return QuotaResult(label=_PROVIDER_ID, windows=windows, plan=None,
-                       details=["Read from the Antigravity CLI (agy usage)"])
+                       details=[_CLI_DETAIL_PREFIX + read_at])
 
 
 def fetch_antigravity_quota() -> QuotaResult:

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import types
+import tempfile
 import unittest
 import urllib.error
 from io import BytesIO
@@ -111,8 +112,11 @@ def _fetch_with_post(post):
 
 class CredentialTests(unittest.TestCase):
     def setUp(self):
-        # The CLI answer is memoized per process; every test starts cold.
-        mod._cli_last = None
+        # Never reuse a card from the developer's real quota cache.
+        self.real_previous = mod._previous_cli_result
+        patcher = mock.patch.object(mod, "_previous_cli_result", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_no_credential_is_no_credentials(self):
         with mock.patch.object(mod, "_load_credential", return_value=None), \
@@ -416,8 +420,11 @@ _AGY_USAGE = {
 
 class CliFallbackTests(unittest.TestCase):
     def setUp(self):
-        # The CLI answer is memoized per process; every test starts cold.
-        mod._cli_last = None
+        # Never reuse a card from the developer's real quota cache.
+        self.real_previous = mod._previous_cli_result
+        patcher = mock.patch.object(mod, "_previous_cli_result", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_cli_used_when_no_stored_credential(self):
         with mock.patch.object(mod, "_load_credential", return_value=None), \
@@ -430,21 +437,57 @@ class CliFallbackTests(unittest.TestCase):
         self.assertEqual([(w.label, w.used_percent, w.reset_at) for w in result.windows],
                          [("Gemini · week", 0.0, "2026-12-24T22:08:00Z")])
 
-    def test_cli_runs_at_most_once_per_interval(self):
+    def test_cli_card_records_when_it_was_read(self):
         with mock.patch.object(mod, "_load_credential", return_value=None), \
-                mock.patch.object(mod, "_cli_clock", side_effect=[1000.0, 1300.0, 1601.0]), \
-                mock.patch.object(mod, "_cli_usage", return_value=_AGY_USAGE) as cli:
-            for _ in range(3):
-                self.assertIsNone(mod.fetch_antigravity_quota().unavailable_reason)
-        self.assertEqual(cli.call_count, 2)
+                mock.patch.object(mod, "_cli_clock", return_value=1797552000.0), \
+                mock.patch.object(mod, "_cli_usage", return_value=_AGY_USAGE):
+            result = mod.fetch_antigravity_quota()
+        self.assertEqual(result.details,
+                         ["Read from the Antigravity CLI (agy usage) at 2026-12-18T00:00:00+00:00"])
 
-    def test_cli_failure_is_also_reused_for_the_interval(self):
+    def _cache_with(self, home, record):
+        Path(home, "quota_cache.json").write_text(
+            json.dumps({"fetched_at": None, "providers": {"antigravity": record}}), encoding="utf-8")
+
+    def _card(self, read_at, **extra):
+        card = {"label": "antigravity", "plan": None, "unavailable_reason": None,
+                "details": [mod._CLI_DETAIL_PREFIX + read_at],
+                "windows": [{"label": "Gemini week", "used_percent": 12.0,
+                             "reset_at": "2026-12-24T22:08:00Z"}]}
+        card.update(extra)
+        return card
+
+    def _previous(self, home, now):
+        fake = types.SimpleNamespace(get_hermes_home=lambda: home)
+        with mock.patch.dict(sys.modules, {"hermes_constants": fake}):
+            return self.real_previous(now)
+
+    def test_recent_cli_card_is_reused_without_running_agy(self):
+        with tempfile.TemporaryDirectory() as home:
+            self._cache_with(home, self._card("2026-12-18T00:00:00+00:00"))
+            prev = self._previous(home, 1797552000.0 + 599)
+        self.assertEqual([(w.label, w.used_percent) for w in prev.windows], [("Gemini week", 12.0)])
+        self.assertEqual(prev.details, [mod._CLI_DETAIL_PREFIX + "2026-12-18T00:00:00+00:00"])
+
+    def test_old_unreadable_or_foreign_cards_are_not_reused(self):
+        with tempfile.TemporaryDirectory() as home:
+            self._cache_with(home, self._card("2026-12-18T00:00:00+00:00"))
+            self.assertIsNone(self._previous(home, 1797552000.0 + 600))
+            self.assertIsNone(self._previous(home, 1797552000.0 - 5))
+            self._cache_with(home, self._card("2026-12-18T00:00:00+00:00", unavailable_reason="no-data"))
+            self.assertIsNone(self._previous(home, 1797552000.0 + 1))
+            self._cache_with(home, self._card("x", details=["Antigravity plan: Pro"]))
+            self.assertIsNone(self._previous(home, 1797552000.0 + 1))
+        with tempfile.TemporaryDirectory() as home:
+            self.assertIsNone(self._previous(home, 1797552000.0))
+
+    def test_reused_card_skips_the_cli(self):
+        cached = mod.QuotaResult(label="antigravity", windows=[], details=["x"])
         with mock.patch.object(mod, "_load_credential", return_value=None), \
-                mock.patch.object(mod, "_cli_clock", side_effect=[50.0, 60.0]), \
-                mock.patch.object(mod, "_cli_usage", return_value=None) as cli:
-            for _ in range(2):
-                self.assertEqual(mod.fetch_antigravity_quota().unavailable_reason, "no-credentials")
-        cli.assert_called_once()
+                mock.patch.object(mod, "_previous_cli_result", return_value=cached), \
+                mock.patch.object(mod, "_cli_usage") as cli:
+            self.assertIs(mod.fetch_antigravity_quota(), cached)
+        cli.assert_not_called()
 
     def test_stored_credential_wins_over_cli(self):
         with mock.patch.object(mod, "_cli_usage") as cli:
