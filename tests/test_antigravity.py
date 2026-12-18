@@ -110,6 +110,10 @@ def _fetch_with_post(post):
 
 
 class CredentialTests(unittest.TestCase):
+    def setUp(self):
+        # The CLI answer is memoized per process; every test starts cold.
+        mod._cli_last = None
+
     def test_no_credential_is_no_credentials(self):
         with mock.patch.object(mod, "_load_credential", return_value=None), \
                 mock.patch.object(mod, "_cli_usage", return_value=None):
@@ -411,6 +415,10 @@ _AGY_USAGE = {
 
 
 class CliFallbackTests(unittest.TestCase):
+    def setUp(self):
+        # The CLI answer is memoized per process; every test starts cold.
+        mod._cli_last = None
+
     def test_cli_used_when_no_stored_credential(self):
         with mock.patch.object(mod, "_load_credential", return_value=None), \
                 mock.patch.object(mod, "_cli_usage", return_value=_AGY_USAGE), \
@@ -421,6 +429,22 @@ class CliFallbackTests(unittest.TestCase):
         self.assertIsNone(result.plan)
         self.assertEqual([(w.label, w.used_percent, w.reset_at) for w in result.windows],
                          [("Gemini · week", 0.0, "2026-12-24T22:08:00Z")])
+
+    def test_cli_runs_at_most_once_per_interval(self):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_cli_clock", side_effect=[1000.0, 1300.0, 1601.0]), \
+                mock.patch.object(mod, "_cli_usage", return_value=_AGY_USAGE) as cli:
+            for _ in range(3):
+                self.assertIsNone(mod.fetch_antigravity_quota().unavailable_reason)
+        self.assertEqual(cli.call_count, 2)
+
+    def test_cli_failure_is_also_reused_for_the_interval(self):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_cli_clock", side_effect=[50.0, 60.0]), \
+                mock.patch.object(mod, "_cli_usage", return_value=None) as cli:
+            for _ in range(2):
+                self.assertEqual(mod.fetch_antigravity_quota().unavailable_reason, "no-credentials")
+        cli.assert_called_once()
 
     def test_stored_credential_wins_over_cli(self):
         with mock.patch.object(mod, "_cli_usage") as cli:

@@ -43,6 +43,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -386,6 +387,13 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
 # Used only when no stored credential is readable. No token is read, refreshed
 # or sent by this path; the CLI talks to Google under its own login.
 _CLI_TIMEOUT_S = 12.0
+# The weekly bucket moves slowly and every `agy usage` boots the whole CLI, so
+# the panel's refresh cadence (down to 15 s) must not become one agy run per
+# sweep. One CLI answer (or one failure) is reused for this long inside the
+# process that runs the sweeps. Kept in memory: this module never writes to disk.
+_CLI_MIN_INTERVAL_S = 600.0
+_cli_last: Optional[tuple[float, Optional[dict[str, Any]]]] = None
+_cli_clock = time.monotonic  # separate seam: tests must not freeze the provider Deadline
 
 
 def _agy_path() -> Optional[str]:
@@ -439,7 +447,13 @@ def _windows_from(payload: Any) -> list[QuotaWindow]:
 
 
 def _fetch_via_cli(deadline: "Deadline") -> QuotaResult:
-    data = _cli_usage(deadline.slice(_CLI_TIMEOUT_S))
+    global _cli_last
+    now = _cli_clock()
+    if _cli_last is not None and 0 <= now - _cli_last[0] < _CLI_MIN_INTERVAL_S:
+        data = _cli_last[1]
+    else:
+        data = _cli_usage(deadline.slice(_CLI_TIMEOUT_S))
+        _cli_last = (now, data)
     if data is None:
         return build_unavailable(_PROVIDER_ID, "no-credentials")
     windows = _windows_from(data)
