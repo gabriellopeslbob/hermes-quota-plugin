@@ -3,6 +3,12 @@
 Newest first. Each entry matches an annotated `vX.Y.Z` tag; the tag message is
 the release note.
 
+## 3.1.1 — 2026-12-21
+
+- Desktop: allow slow CLI startup with 60 s status and monitor timeouts and
+  a 120 s refresh timeout. Manual and background refreshes share one run per
+  profile. Keep the last saved quota snapshot visible when polling fails.
+
 ## 3.1.0 — 2026-11-06
 
 - Desktop Quota: every saved account and every quota window is visible at

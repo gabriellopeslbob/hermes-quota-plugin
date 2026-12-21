@@ -56,7 +56,7 @@ const ID = "quota";
 // gateway, so the two halves can really be different builds. `tests/test_widget_version.py`
 // fails when they drift; a mismatch found at runtime is surfaced in the pane
 // instead of looking like a broken feature.
-const WIDGET_VERSION = "3.1.0";
+const WIDGET_VERSION = "3.1.1";
 
 // Module-level ctx handle (set in register). The data hook below needs it.
 let CTX = null;
@@ -1043,8 +1043,10 @@ function formatAgeSeconds(seconds) {
 
 const QUOTA_QUERY_KEY = ["quota", "widget"];
 const SNAPSHOT_KEY = "lastPayload";
-const CLI_TIMEOUT_MS = 15_000;
-const _refreshInFlight = new Set();
+// Each cli.exec starts a fresh CLI process (~25 s on Windows).
+const CLI_TIMEOUT_MS = 60_000;
+const REFRESH_TIMEOUT_MS = 120_000;
+const _refreshInFlight = new Map();
 
 function normalizeQuotaScope(owner) {
 	const connectionId = String(owner?.connectionId || "").trim();
@@ -1257,6 +1259,7 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 					// still bounds the call; host.request has no per-call timeout.
 					return host.request("cli.exec", {
 						argv: ["--profile", scope.profile, ...argv],
+						timeout: Math.ceil(remainingMs / 1000),
 					});
 				}
 				const routes = await host.profileRoutes();
@@ -1276,6 +1279,7 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 				}
 				const params = {
 					argv: ["--profile", matches[0].targetProfile, ...argv],
+					timeout: Math.ceil(remainingMs / 1000),
 				};
 				return options
 					? host.requestProfile(
@@ -1306,16 +1310,22 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 	}
 }
 
-/** Out-of-band refresh: at most one in flight, never awaited by the UI. */
-async function refreshQuotaCache(scope) {
-	if (!scope) return false;
-	const key = JSON.stringify([scope.connectionId, scope.profile]);
-	if (_refreshInFlight.has(key)) return false;
-	_refreshInFlight.add(key);
-	try {
-		await quotaCli(scope, ["quota", "refresh"]);
+/** One refresh per scope. Manual clicks can wait for an ongoing refresh. */
+async function refreshQuotaCache(scope, options) {
+	const key = JSON.stringify([scope?.connectionId, scope?.profile]);
+	const inFlight = _refreshInFlight.get(key);
+	if (!options && (!scope || inFlight)) return false;
+	if (inFlight) {
+		await inFlight;
 		return true;
-	} catch {
+	}
+	const refresh = quotaCli(scope, ["quota", "refresh"], REFRESH_TIMEOUT_MS, options);
+	_refreshInFlight.set(key, refresh);
+	try {
+		await refresh;
+		return true;
+	} catch (error) {
+		if (options) throw error;
 		return false;
 	} finally {
 		_refreshInFlight.delete(key);
@@ -1328,7 +1338,7 @@ function useQuota() {
 	const scope = normalizeQuotaScope(owner);
 	const queryKey = quotaQueryKey(scope);
 	const intervalMs = Math.max(5, intervalSec) * 1000;
-	return useQuery({
+	const { data, isError, isLoading, isPlaceholderData } = useQuery({
 		queryKey,
 		queryFn: async () => {
 			const result = await quotaCli(scope, [
@@ -1366,7 +1376,6 @@ function useQuota() {
 			}
 			return data;
 		},
-		placeholderData: readSnapshot(scope),
 		enabled: Boolean(scope),
 		refetchInterval: intervalMs,
 		// The user asked for this cadence; honour it while the window is
@@ -1375,6 +1384,20 @@ function useQuota() {
 		staleTime: Math.max(5_000, Math.floor(intervalMs / 2)),
 		retry: 1,
 	});
+	// A failed initial poll drops React Query's placeholder. Keep the scoped
+	// snapshot visible until the query has data, including after a bad read.
+	const connectionId = scope?.connectionId;
+	const profile = scope?.profile;
+	const snapshot = useMemo(
+		() => data == null && profile != null ? readSnapshot({ connectionId, profile }) : undefined,
+		[data, connectionId, profile],
+	);
+	return {
+		data: data ?? snapshot,
+		isError,
+		isLoading: isLoading && !snapshot,
+		isPlaceholderData: Boolean(snapshot) || isPlaceholderData,
+	};
 }
 
 // The bar is a clipped single line: a chip must never wrap or get squeezed.
@@ -2639,7 +2662,7 @@ function QuotaPane({ page = false } = {}) {
 	const refresh = useMutation({
 		mutationFn: async () => {
 			const scope = normalizeQuotaScope(host.state.focusedSessionOwner.get());
-			await quotaCli(scope, ["quota", "refresh"], CLI_TIMEOUT_MS, {
+			await refreshQuotaCache(scope, {
 				spawnPriority: "foreground",
 			});
 			return scope;
@@ -3093,7 +3116,7 @@ function asObject(value) {
 // ---- data ----
 
 const MONITOR_QUERY_KEY = ["quota", "monitor"];
-const MONITOR_TIMEOUT_MS = 30_000;
+const MONITOR_TIMEOUT_MS = 60_000;
 
 function monitorQueryKey(scope, kind) {
 	return [...MONITOR_QUERY_KEY, kind, scope ? scope.connectionId : null, scope ? scope.profile : null];

@@ -111,25 +111,21 @@ const factory = new Function(
   "CTX",
   "setTimeout",
   "clearTimeout",
-  `${source.slice(start, end)}\nreturn { CLI_TIMEOUT_MS, normalizeQuotaScope, parseJsonOutput, quotaQueryKey, readSnapshot, writeSnapshot, quotaCli, refreshQuotaCache, refreshFocusedQuota: typeof refreshFocusedQuota === "function" ? refreshFocusedQuota : undefined };`,
+  `${source.slice(start, end)}\nreturn { normalizeQuotaScope, parseJsonOutput, quotaQueryKey, readSnapshot, writeSnapshot, quotaCli, refreshQuotaCache };`,
 );
 const api = factory(host, CTX, setTimeout, clearTimeout);
 const invalidated = [];
 const mutationConfig = new Function(
-  "refreshFocusedQuota",
+  "refreshQuotaCache",
   "host",
   "normalizeQuotaScope",
-  "quotaCli",
-  "CLI_TIMEOUT_MS",
   "quotaQueryKey",
   "qc",
   `return (${extractObjectAfter("const refresh = useMutation(")});`,
 )(
-  api.refreshFocusedQuota,
+  api.refreshQuotaCache,
   host,
   api.normalizeQuotaScope,
-  api.quotaCli,
-  api.CLI_TIMEOUT_MS,
   api.quotaQueryKey,
   { invalidateQueries: (request) => invalidated.push(request.queryKey) },
 );
@@ -141,6 +137,7 @@ const makeUseQuota = new Function(
   "refreshIntervalAtom",
   "useQueryClient",
   "useValue",
+  "useMemo",
   "useQuery",
   "normalizeQuotaScope",
   "quotaQueryKey",
@@ -160,10 +157,13 @@ const makeUseQuota = new Function(
   const routedCall = calls.shift();
 
   const manualRefresh = mutationConfig.mutationFn();
+  const concurrentPoll = api.refreshQuotaCache(ownerA);
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
+  const pollDuringManual = await concurrentPoll;
   const manualScope = await manualRefresh;
   mutationConfig.onSuccess(manualScope);
-  const manualCall = calls.shift();
+  const manualCalls = calls.splice(0);
+  const manualCall = manualCalls[0];
 
   api.writeSnapshot(ownerA, { owner: "a" });
   api.writeSnapshot(ownerB, { owner: "b" });
@@ -176,12 +176,18 @@ const makeUseQuota = new Function(
   };
   const hookInvalidated = [];
   const refreshIntervalAtom = {};
+  let pollResult;
+  let hookOptions;
   const useQuota = makeUseQuota(
     host,
     refreshIntervalAtom,
     () => ({ invalidateQueries: (request) => hookInvalidated.push(request.queryKey) }),
     (atom) => atom === refreshIntervalAtom ? 60 : focusedOwner,
-    (options) => options,
+    (fn) => fn(),
+    (options) => {
+      hookOptions = options;
+      return pollResult;
+    },
     api.normalizeQuotaScope,
     api.quotaQueryKey,
     api.quotaCli,
@@ -190,11 +196,25 @@ const makeUseQuota = new Function(
     api.readSnapshot,
     api.refreshQuotaCache,
   );
-  const hookOptions = useQuota();
+  pollResult = { isLoading: true };
+  const pendingData = useQuota().data;
+  const ownerAHookOptions = hookOptions;
+  pollResult = { isError: true };
+  const failedView = useQuota();
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
-  const hookData = await hookOptions.queryFn();
+  const switchedData = useQuota().data;
+  pollResult = { data: { providers: {} } };
+  const freshData = useQuota().data;
+  const hookData = await ownerAHookOptions.queryFn();
   await new Promise((resolve) => setImmediate(resolve));
   const hookCalls = calls.splice(0);
+  const hookInvalidations = hookInvalidated.splice(0);
+
+  nextResult = { code: 0, output: "bad JSON" };
+  const unreadableData = await ownerAHookOptions.queryFn();
+  await new Promise((resolve) => setImmediate(resolve));
+  const snapshotAfterBadRead = api.readSnapshot(ownerA);
+  calls.splice(0);
 
   nextResult = { code: 127, output: "quota: command not found" };
   let failure = "";
@@ -331,15 +351,22 @@ const makeUseQuota = new Function(
     routedCall,
     manualScope,
     manualCall,
+    manualCallCount: manualCalls.length,
+    pollDuringManual,
     invalidated,
     snapshots,
     storageKeys: [...storage.keys()],
-    hookQueryKey: hookOptions.queryKey,
-    hookEnabled: hookOptions.enabled,
-    hookPlaceholder: hookOptions.placeholderData,
+    hookQueryKey: ownerAHookOptions.queryKey,
+    hookEnabled: ownerAHookOptions.enabled,
+    pendingData,
+    failedView,
+    switchedData,
+    freshData,
     hookData,
+    unreadableData,
+    snapshotAfterBadRead,
     hookCalls,
-    hookInvalidated,
+    hookInvalidated: hookInvalidations,
     failure,
     failedCalls,
     refreshResults,
@@ -484,6 +511,10 @@ class WidgetProfileRoutingTests(unittest.TestCase):
             self.result["invalidated"],
         )
 
+    def test_poll_does_not_spawn_another_refresh_during_manual_refresh(self) -> None:
+        self.assertFalse(self.result["pollDuringManual"])
+        self.assertEqual(1, self.result["manualCallCount"])
+
     def test_query_keys_and_snapshots_are_scope_isolated(self) -> None:
         self.assertNotEqual(*self.result["queryKeys"])
         self.assertEqual([{"owner": "a"}, {"owner": "b"}], self.result["snapshots"])
@@ -492,11 +523,34 @@ class WidgetProfileRoutingTests(unittest.TestCase):
         self.assertNotEqual(*keys)
         self.assertNotIn("lastPayload", keys)
 
+    def test_pending_and_failed_polls_render_the_scoped_snapshot(self) -> None:
+        self.assertEqual({"owner": "a"}, self.result.get("pendingData"))
+        failed = self.result["failedView"]
+        self.assertTrue(failed["isError"])
+        self.assertTrue(failed["isPlaceholderData"])
+        self.assertEqual({"owner": "a"}, failed["data"])
+        self.assertEqual({"owner": "b"}, self.result.get("switchedData"))
+        self.assertEqual({"providers": {}}, self.result["freshData"])
+
+    def test_unreadable_poll_does_not_erase_the_snapshot(self) -> None:
+        self.assertIsNone(self.result["unreadableData"])
+        self.assertEqual(self.result["hookData"], self.result["snapshotAfterBadRead"])
+
+    def test_cli_timeouts_allow_slow_startup_on_both_routes(self) -> None:
+        for name, seconds in (("routedCall", 60), ("legacyCall", 60), ("manualCall", 120)):
+            with self.subTest(call=name):
+                call = self.result[name]
+                self.assertEqual(seconds, call["params"].get("timeout"))
+                if "timeoutMs" in call:
+                    self.assertGreater(call["timeoutMs"], (seconds - 1) * 1000)
+                    self.assertLessEqual(call["timeoutMs"], seconds * 1000)
+        for call in self.result["refreshCalls"]:
+            self.assertEqual(120, call["params"].get("timeout"))
+
     def test_query_hook_captures_scope_for_read_refresh_and_invalidation(self) -> None:
         expected_key = ["quota", "widget", "remote-a", "shared"]
         self.assertEqual(expected_key, self.result["hookQueryKey"])
         self.assertTrue(self.result["hookEnabled"])
-        self.assertEqual({"owner": "a"}, self.result["hookPlaceholder"])
         self.assertEqual({"codex": {"windows": []}}, self.result["hookData"]["providers"])
         self.assertEqual(2, len(self.result["hookCalls"]))
         self.assertTrue(
